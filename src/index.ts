@@ -7,6 +7,10 @@ import {
   type UiTone,
 } from "@sculptr/sdk";
 import { findSaveModel, type SaveModel } from "@sculptr/detect";
+import { analyze, type CoopModel } from "./analyze";
+import { initGlobals, installCoop } from "./coop";
+import { coopText } from "./coop-text";
+import { startSession, type CoopSettings } from "./session";
 import { initText } from "@sculptr/text";
 import { lobbyKey, roomLobbyKey } from "./fingerprint";
 import { text, type Text } from "./i18n";
@@ -26,7 +30,8 @@ import defaultSheet from "./sprites/default.png?inline";
  *
  * Each player's copy of this mod reports where its player is -- room, feet position, facing,
  * pose -- to a lobby on the relay, and draws whoever
- * else the lobby says is in the same room. Chat and shared saves (`shared.ts`) ride the same socket.
+ * else the lobby says is in the same room. Chat, shared saves (`shared.ts`) and co-op (`coop.ts`,
+ * `session.ts`) ride the same socket.
  *
  * ## How other players look
  *
@@ -108,6 +113,11 @@ interface OnlinePanel {
   onChatKeyChanged: (handler: () => void) => void;
   /** Told when the player moves the save-sharing toggle. */
   onShareSavesChanged: (handler: (on: boolean) => void) => void;
+  coop: () => CoopSettings;
+  /** Whether a friend's character fades as it comes close. */
+  fade: () => boolean;
+  onCoopChanged: (handler: () => void) => void;
+  tally: Ref<{ deaths: number; rescues: number }>;
 }
 
 interface Remote {
@@ -115,6 +125,8 @@ interface Remote {
   name: string;
   skin: string | null;
   state: State | null;
+  /** The last room they were seen in. */
+  room: number | null;
   slot: number | null;
   /** The slot's sprite holds this player's character and the game has been told about them. */
   shown: boolean;
@@ -144,6 +156,7 @@ const install = function (
   player: PlayerModel,
   /** How the game saves and loads, for shared saves; null when detect could not tell. */
   saves: SaveModel | null,
+  model: CoopModel,
   panel: OnlinePanel,
 ): void {
   /**
@@ -224,6 +237,9 @@ ${player.objects
 }`,
   )
   .join("\n")}
+${model.deadVar ? `if (global.online_found != noone) {\n  if (global.online_found.${model.deadVar}) global.online_found = noone;\n}` : ""}
+// Just put in a bubble: Studio only deactivates it at the end of the frame (see coop.ts).
+if (global.online_found == global.online_soft && global.online_softT < 2) global.online_found = noone;
 return global.online_found;`,
   });
 
@@ -319,6 +335,7 @@ draw_set_alpha(ol_a);`,
       /** The chat key, as a virtual-key code. A variable because the player can rebind it, and this
        *  GML is written before they have said which key they want. */
       "chatKey",
+      "fade",
       /** The prompt of the chat box. Text rather than a picture, because GameMaker's own input box
        *  draws it; English until the app says otherwise, since that much is ASCII whatever the
        *  game's encoding is. */
@@ -377,6 +394,8 @@ draw_set_alpha(ol_a);`,
         ${v.noteT} = 0;
         ${v.chatKey} = ${gameMakerKey("Space")};
         ${v.chatCool} = 0;
+        ${v.fade} = 1;
+        ${initGlobals}
         ${send("ready")}
       `,
       step: ({ v, call, send }) => `
@@ -393,6 +412,13 @@ draw_set_alpha(ol_a);`,
             }
           }
           if (${v.chatT}[${v.i}] > 0) ${v.chatT}[${v.i}] -= 1;
+          // What coop.ts reads about everyone else.
+          global.online_pon[${v.i}] = (${v.on}[${v.i}] && ${v.seen}[${v.i}]);
+          global.online_px[${v.i}] = ${v.dx}[${v.i}];
+          global.online_py[${v.i}] = ${v.dy}[${v.i}];
+          global.online_proom[${v.i}] = ${v.room}[${v.i}];
+          global.online_ppose[${v.i}] = ${v.pose}[${v.i}];
+          global.online_pname[${v.i}] = ${v.name}[${v.i}];
         }
         if (${v.myChatT} > 0) ${v.myChatT} -= 1;
         if (${v.noteT} > 0) ${v.noteT} -= 1;
@@ -420,7 +446,11 @@ draw_set_alpha(ol_a);`,
       endStep: ({ v, call, send }) => `
         ${v.who} = ${call("me")};
         ${v.tick} += 1;
-        if (${v.who} == noone) {
+        if (${v.who} == noone && global.online_bub) {
+          ${v.last} = "B " + string(global.online_bubroom) + " " + string(global.online_bubx)
+            + " " + string(global.online_buby);
+          ${send("me", v.last)}
+        } else if (${v.who} == noone) {
           // Repeated now and then even when nothing changed: the JavaScript side takes silence to
           // mean the game is gone (see GAME_SILENCE_MS).
           if (${v.last} != "-" || ${v.tick} mod ${HEARTBEAT_STEPS} == 0) {
@@ -459,6 +489,9 @@ draw_set_alpha(ol_a);`,
             ${v.say} = ${v.who}.y + (${v.h} - ${v.yo}) * ${v.ys};
           }
           ${v.sax} = ${v.who}.x + (${v.w} / 2 - ${v.xo}) * ${v.xs};
+          global.online_sax = ${v.sax};
+          global.online_say = ${v.say};
+          global.online_flip = ${v.sfy};
           ${v.txt} = string(room) + " " + string(${v.sax}) + " " + string(${v.say})
             + " " + string(${v.sfx}) + " " + string(${v.sfy}) + " " + string(${v.who}.image_angle)
             + " " + string(${v.who}.hspeed) + " " + string(${v.who}.vspeed) + " " + ${v.nm};
@@ -472,10 +505,18 @@ draw_set_alpha(ol_a);`,
         ${sprites.map((sprite, slot) => `${v.spr}[${slot}] = ${sprite.id};`).join("\n        ")}
         ${v.who} = ${call("me")};
         for (${v.i} = 0; ${v.i} < ${SLOTS}; ${v.i} += 1) {
-          if (${v.on}[${v.i}] && ${v.seen}[${v.i}] && ${v.room}[${v.i}] == room && ${v.spr}[${v.i}] >= 0) {
+          if (${v.on}[${v.i}] && ${v.seen}[${v.i}] && ${v.room}[${v.i}] == room && ${v.spr}[${v.i}] >= 0
+              && ${v.pose}[${v.i}] == 4) {
+            // Down, floating in a bubble, falling: touch or shoot it.
+            ${v.ly} = ${v.dy}[${v.i}] + sin(current_time / 250) * 3;
+            draw_sprite_ext(${v.spr}[${v.i}], ${POSES[3].first} + floor(current_time / 20 * ${POSES[3].speed}) mod ${POSES[3].count},
+              ${v.dx}[${v.i}], ${v.ly} + 16, 1, 1, 0, c_white, 0.95);
+            ${call("orb", `${v.dx}[${v.i}]`, v.ly, "22", "1")};
+            ${call("label", `${v.dx}[${v.i}]`, `${v.ly} - 34`, `${v.name}[${v.i}]`, "1")};
+          } else if (${v.on}[${v.i}] && ${v.seen}[${v.i}] && ${v.room}[${v.i}] == room && ${v.spr}[${v.i}] >= 0) {
             ${poseSwitch(`${v.pose}[${v.i}]`, { first: v.first, count: v.count, speed: v.speed })}
             ${v.alpha} = 0.85;
-            if (${v.who} != noone) {
+            if (${v.who} != noone && ${v.fade}) {
               // Fade out as they come close, so a ghost never hides the game's own player.
               ${v.alpha} = max(0.2, min(0.85, point_distance(${v.dx}[${v.i}], ${v.dy}[${v.i}], ${v.who}.x, ${v.who}.y) / 100));
             }
@@ -559,6 +600,7 @@ draw_set_alpha(ol_a);`,
       `,
       // The player rebound the chat key. Applies on the very next frame; nothing is rebuilt.
       chatKey: ({ v, payload }) => `${v.chatKey} = real(${payload});`,
+      fade: ({ v, payload }) => `${v.fade} = real(${payload});`,
       // Echoed back so the app can see what the game made of it: see `pushPrompt`.
       prompt: ({ v, payload, send }) => `${v.prompt} = ${payload};
         ${send("prompt", v.prompt)}`,
@@ -570,6 +612,7 @@ draw_set_alpha(ol_a);`,
     : null;
   panel.sharing.value = shared !== null;
   panel.onShareSavesChanged((on) => shared?.setEnabled(on));
+  installCoop(mod, model);
 
   // -- JavaScript --------------------------------------------------------------------------------
 
@@ -592,6 +635,23 @@ draw_set_alpha(ol_a);`,
   /** Rebuilt whole rather than patched, because it is at most SLOTS + 1 rows and the alternative is
    *  keeping two representations of the same list in step. Called only when something actually
    *  changed -- never on the state messages that arrive many times a second. */
+  const session = startSession(mod, {
+    connection: () => connection,
+    peers: () => [...remotes.values()],
+    me: () => me(),
+    settings: () => panel.coop(),
+    t: () => coopText(language()),
+    picture: (words) => createText(printable(words), NAME),
+    note: (words) => note(words),
+    tally: (deaths, rescues) => (panel.tally.value = { deaths, rescues }),
+  });
+  const pushFade = () => mod.send("fade", panel.fade() ? "1" : "0");
+  panel.onCoopChanged(() => {
+    session.refresh();
+    pushFade();
+  });
+  const language = () => identity.language;
+
   const refreshPlayers = () => {
     panel.players.value = [
       { id: "you", name: me(), you: true },
@@ -681,6 +741,9 @@ draw_set_alpha(ol_a);`,
   const remove = (remote: Remote) => {
     remotes.delete(remote.id);
     refreshPlayers();
+    const was = remote.room;
+    remote.room = null;
+    session.changed(remote, was);
     if (remote.slot === null) return;
     mod.send("drop", `${remote.slot}`);
     slots[remote.slot] = null;
@@ -696,12 +759,14 @@ draw_set_alpha(ol_a);`,
       name: peer.name,
       skin: peer.skin,
       state: peer.state ?? null,
+      room: peer.state?.[0] ?? null,
       slot: null,
       shown: false,
     };
     remotes.set(remote.id, remote);
     refreshPlayers();
     place(remote);
+    session.changed(remote, null);
   };
 
   const clear = () => {
@@ -713,6 +778,7 @@ draw_set_alpha(ol_a);`,
     switch (message.t) {
       case "welcome": {
         clear();
+        session.welcome(message.id);
         for (const peer of message.peers) add(peer);
         const others = message.peers.length;
         note(others === 0 ? t().game.alone : t().game.others(others));
@@ -733,7 +799,15 @@ draw_set_alpha(ol_a);`,
         const remote = remotes.get(message.id);
         if (!remote) return;
         remote.state = message.s;
+        const was = remote.room;
+        remote.room = message.s?.[0] ?? was;
         sendState(remote);
+        session.changed(remote, was);
+        return;
+      }
+      case "mod": {
+        const remote = remotes.get(message.id);
+        if (remote) session.received(remote, message.d);
         return;
       }
       case "skin": {
@@ -860,6 +934,7 @@ draw_set_alpha(ol_a);`,
   mod.on("ready", () => {
     pushChatKey();
     pushPrompt();
+    pushFade();
     for (const remote of remotes.values()) {
       if (remote.slot === null || !remote.shown) continue;
       mod.send("peer", `${remote.slot} ${createText(printable(remote.name), NAME)}`);
@@ -875,10 +950,18 @@ draw_set_alpha(ol_a);`,
       return;
     }
     const parts = payload.split(" ");
+    if (parts[0] === "B") {
+      const [room, x, y] = parts.slice(1).map(Number);
+      if (![room, x, y].every(Number.isFinite)) return;
+      session.moved(room!);
+      connection.setState([room!, x!, y!, 1, 1, 0, 4]);
+      return;
+    }
     const [room, x, y, facing, flipped, angle, hspeed, vspeed] = parts.slice(0, 8).map(Number);
     const sprite = parts.slice(8).join(" ");
     const numbers = [room, x, y, facing, flipped, angle, hspeed, vspeed];
     if (numbers.some((value) => value === undefined || !Number.isFinite(value))) return;
+    session.moved(room!);
     connection.setState([
       room!,
       x!,
@@ -917,6 +1000,7 @@ draw_set_alpha(ol_a);`,
   const pushPrompt = () => {
     wanted = t().game.say;
     mod.send("prompt", wanted);
+    session.refresh();
   };
   mod.on("prompt", (echo) => {
     if (echo === wanted || wanted === english) return;
@@ -970,6 +1054,16 @@ export default createMod((mod) => {
   const players = mod.ui.state<PanelPlayer[]>([]);
   const history = mod.ui.state<ChatLine[]>([]);
   const supported = mod.ui.state(key !== null && player !== null);
+  const shots = mod.ui.state(true, { persist: "shots" });
+  const bubble = mod.ui.state(true, { persist: "bubble" });
+  const bounce = mod.ui.state(true, { persist: "bounce" });
+  const bubbleKey = mod.ui.state("KeyB", { persist: "bubbleKey" });
+  const readyKey = mod.ui.state("KeyG", { persist: "readyKey" });
+  const fade = mod.ui.state(true, { persist: "fade" });
+  const sounds = mod.ui.state(true, { persist: "sounds" });
+  const tally = mod.ui.state({ deaths: 0, rescues: 0 });
+  const coop = key !== null && player !== null ? analyze(mod.content, player, model.ok ? model.value : null) : null;
+  let onCoop: () => void = () => {};
 
   // `install` owns the channel to the game, so it hands back the one thing this side needs: a way
   // to say the key moved. Null until then, which is also the unsupported case -- there is nothing
@@ -984,6 +1078,7 @@ export default createMod((mod) => {
   // `onPlayerChange` below, and the panel follows because its labels are bound to functions.
   const language = mod.ui.state(mod.getPlayer().language);
   const t = (): Text => text(language.value);
+  const c = () => coopText(language.value);
 
   const current = () => ({ label: t().status[status.value], tone: STATUS_TONE[status.value] });
 
@@ -1027,12 +1122,36 @@ export default createMod((mod) => {
       ),
     ]),
 
+    ui.section({ title: () => c().together }, [
+      ui.toggle({
+        label: () => c().shots,
+        value: shots,
+        disabled: () => !coop?.bullet,
+        onChange: () => onCoop(),
+      }),
+      ui.toggle({
+        label: () => c().bubble,
+        value: bubble,
+        disabled: () => !coop?.reload,
+        onChange: () => onCoop(),
+      }),
+      ui.toggle({ label: () => c().bounce, value: bounce, onChange: () => onCoop() }),
+      ui.toggle({ label: () => c().fade, value: fade, onChange: () => onCoop() }),
+      ui.toggle({ label: () => c().sounds, value: sounds, onChange: () => onCoop() }),
+      ui.dynamic(() => [ui.text(c().click, { tone: "muted" })]),
+      ui.dynamic(() => (coop?.bullet ? [] : [ui.text(c().noShots, { tone: "muted" })])),
+      ui.dynamic(() => (coop?.reload ? [] : [ui.text(c().noBubble, { tone: "muted" })])),
+      ui.dynamic(() => [ui.text(c().tally(tally.value.deaths, tally.value.rescues))]),
+    ]),
+
     ui.section({ title: () => t().controls }, [
       ui.keybind({
         label: () => t().chat,
         value: chatKey,
         onChange: () => onChatKey(),
       }),
+      ui.keybind({ label: () => c().bubbleKey, value: bubbleKey, onChange: () => onCoop() }),
+      ui.keybind({ label: () => c().readyKey, value: readyKey, onChange: () => onCoop() }),
     ]),
 
     ui.section({ title: () => t().saves }, [
@@ -1058,7 +1177,7 @@ export default createMod((mod) => {
     console.warn("[online] could not read this game's contents, so it cannot be matched to a lobby");
     return;
   }
-  if (!player) {
+  if (!player || !coop) {
     console.warn("[online] no player object found in this game, staying offline");
     return;
   }
@@ -1067,7 +1186,23 @@ export default createMod((mod) => {
   console.log(
     `[online] player ${player.objects.join(", ")}, drawn at ${player.xscale} x ${player.yscale}`,
   );
-  install(mod, key, player, model.ok ? model.value : null, {
+  console.log(
+    `[online] bullet ${coop.bullet}, shootable ${coop.targets.join(", ") || "-"}, ` +
+      `saves ${coop.saves.join(", ") || "-"}, reload ${coop.reload}, air jump ${coop.airJump}, ` +
+      `kill ${coop.kill}, dead flag ${coop.deadVar}`,
+  );
+  install(mod, key, player, model.ok ? model.value : null, coop, {
+    coop: () => ({
+      shots: shots.value && coop.bullet !== null,
+      bubble: bubble.value && coop.reload !== null,
+      bounce: bounce.value,
+      bubbleKey: bubbleKey.value,
+      readyKey: readyKey.value,
+      sounds: sounds.value,
+    }),
+    onCoopChanged: (handler) => (onCoop = handler),
+    fade: () => fade.value,
+    tally,
     chatKey,
     status,
     players,
