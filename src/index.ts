@@ -238,8 +238,8 @@ ${player.objects
   )
   .join("\n")}
 ${model.deadVar ? `if (global.online_found != noone) {\n  if (global.online_found.${model.deadVar}) global.online_found = noone;\n}` : ""}
-// Just put in a bubble: Studio only deactivates it at the end of the frame (see coop.ts).
-if (global.online_found == global.online_soft && global.online_softT < 2) global.online_found = noone;
+// Frozen in a bubble (see coop.ts): still in the game, but not alive.
+if (global.online_found == global.online_soft) global.online_found = noone;
 return global.online_found;`,
   });
 

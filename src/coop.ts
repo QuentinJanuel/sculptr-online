@@ -18,16 +18,19 @@
  * stood on, while the fight goes on.
  *
  * Where the game kills through a script of its own, that script is hooked and the death never
- * happens: the player is deactivated, which to the game's code looks like the missing player it
- * already copes with after a death, minus the game over, the reload and the random numbers its
- * death effects take. Popping activates it again. With no living teammate left in the room to pop
- * it, the game's own death runs after all. A game that kills inline, or keeps a dead player around
- * with a flag, really dies, floats, and reloads when popped.
+ * happens: the player stays in the game where it was hit, but unseen, frozen, deaf to the keys and
+ * touching nothing, so a boss that looks for it still finds it and the fight takes the same random
+ * numbers as on everyone else's screen. Popping lets it go again. With no living teammate left in
+ * the room to pop it, the game's own death runs after all, and something that destroys the frozen
+ * player some other way is a real death too. A game that kills inline, or keeps a dead player
+ * around with a flag, really dies, floats, and reloads when popped.
  *
  * ## Ready
  *
  * Once everyone in a room is ready, a countdown restarts that room on every game in it, on one
- * random seed, with each player back where they last came into it.
+ * random seed, with each player back where they last came into it, and in GameMaker 8 the music
+ * from its start: it is stopped so the room's own code plays it again, which also gets past a mod
+ * or a guard that keeps a playing track going, and put back by this mod if the game does not.
  *
  * Shooting it is the one thing the shooter's game decides: it sees its own bullet reach the bubble,
  * which is what the player saw, and tells the player inside.
@@ -38,6 +41,8 @@ import type { CoopModel } from "./analyze";
 import { GLYPH, installArt } from "./art";
 
 export const SLOTS = 16;
+/** One opaque pixel, as a PNG. */
+const PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=";
 const TRACKED = 16;
 const GHOSTS = 48;
 const SPARKS = 16;
@@ -66,13 +71,19 @@ export const initGlobals = `
   global.online_flip = 1;
   global.online_soft = noone;
   global.online_softP = 0;
-  global.online_softT = 0;
+  global.online_softV = 1;
+  global.online_softM = -1;
+  global.online_softX = 0;
+  global.online_softY = 0;
   global.online_cansoft = 0;
   global.online_grace = 0;
 `;
 
 export const installCoop = function (mod: Mod, model: CoopModel): void {
   installArt(mod);
+  // What the frozen player collides with: one pixel, a hundred thousand pixels away from it.
+  const nomask = mod.resource.sprite.create("nomask", { origin: { x: 100000, y: 100000 } });
+  nomask.load([PIXEL]).catch((error: unknown) => console.warn("[online] the frozen player keeps its mask:", error));
   const bullet = model.bullet;
   const file = mod.scratchPath("coop.txt");
   /** What has to happen after a reload. Kept in a file too, because in many games reloading is a
@@ -87,18 +98,39 @@ file_text_close(${v.pend});`;
   const soft = model.kill !== null && model.deadVar === null;
   const kill = model.kill === null ? "" : `${model.kill}();`;
 
-  /** Takes the player out of the game without its death: why is 2 for a death, 3 on purpose. */
+  /** Holds the frozen player where it was hit, unseen and touching nothing. Every frame, because its
+   *  own events still run. */
+  mod.resource.script.create({
+    name: "freeze",
+    body: () => `if (!instance_exists(global.online_soft)) exit;
+with (global.online_soft) {
+  x = global.online_softX;
+  y = global.online_softY;
+  xprevious = x;
+  yprevious = y;
+  hspeed = 0;
+  vspeed = 0;
+  visible = false;
+  if (${nomask.id} >= 0) mask_index = ${nomask.id};
+}`,
+  });
+
+  /** Freezes the player instead of its death: why is 2 for a death, 3 on purpose. It stays in the
+   *  game, because a boss that cannot find it fights as if it had died. */
   mod.resource.script.create({
     name: "soften",
     args: ["who", "why"],
-    body: ({ a }) => `if (${a.who} == noone) exit;
+    body: ({ a, call }) => `if (${a.who} == noone) exit;
 global.online_soft = ${a.who};
 global.online_softP = ${a.who}.persistent;
-global.online_softT = 0;
-// Never carried into another room: a reload leaves no stray deactivated player behind.
+global.online_softV = ${a.who}.visible;
+global.online_softM = ${a.who}.mask_index;
+global.online_softX = ${a.who}.x;
+global.online_softY = ${a.who}.y;
+// Never carried into another room: a reload leaves no stray frozen player behind.
 ${a.who}.persistent = false;
-instance_deactivate_object(${a.who});
-global.online_bub = ${a.why};`,
+global.online_bub = ${a.why};
+${call("freeze")};`,
   });
 
   if (soft) {
@@ -106,18 +138,19 @@ global.online_bub = ${a.why};`,
 // Just popped: a moment to get clear of whatever is there.
 if (global.online_grace > 0) exit;
 if (global.online_soft == noone && global.online_cansoft) ${call("soften", call("me"), "2")};
-// Also a second hit in the same frame, before Studio deactivates it.
+// Already frozen: a second hit, or one it could not dodge.
 if (global.online_soft != noone) exit;
 return ${original.call()};`);
   }
 
-  /** Out of a soft bubble: the player is active again, as persistent as it was. */
-  const wake = (v: Record<"o" | "wake", string>) => `instance_activate_object(global.online_soft);
-${v.o} = global.online_soft;
-// GameMaker 8 activates at once; Studio at the end of the frame, so beginStep finishes it there.
-if (instance_exists(${v.o})) ${v.o}.persistent = global.online_softP;
-${v.wake} = global.online_soft;
-global.online_soft = noone;`;
+  /** Out of a soft bubble: the player is itself again. */
+  const wake = (v: Record<"o", string>) => `${v.o} = global.online_soft;
+global.online_soft = noone;
+if (instance_exists(${v.o})) {
+  ${v.o}.persistent = global.online_softP;
+  ${v.o}.visible = global.online_softV;
+  ${v.o}.mask_index = global.online_softM;
+}`;
 
   /** Puts the player back where `wait` says, once the game has one again (not before: a restarting
    *  game is still setting itself up), for `settle` frames. Ready also makes one if none came. */
@@ -144,6 +177,30 @@ global.online_soft = noone;`;
   }
   if (${v.wait} == 0 && file_exists(${file})) file_delete(${file});
 }`;
+
+  if (mod.engine === "gm8") {
+    /** The music playing (the last one, if several), or -1; with stop, it stops too. Music is what
+     *  plays as a background or multimedia sound: one played as a normal sound is left alone. */
+    mod.resource.script.create({
+      name: "music",
+      args: ["stop"],
+      body: ({ a }) => `var ol_i, ol_k, ol_r;
+ol_r = -1;
+// shortcut: a sound numbered past 4095 is never seen; raise it if a game ever has that many.
+for (ol_i = 0; ol_i < 4096; ol_i += 1) {
+  if (sound_exists(ol_i)) {
+    ol_k = sound_get_kind(ol_i);
+    if (ol_k == 1 || ol_k == 3) {
+      if (sound_isplaying(ol_i)) {
+        ol_r = ol_i;
+        if (${a.stop}) sound_stop(ol_i);
+      }
+    }
+  }
+}
+return ol_r;`,
+    });
+  }
 
   /** A soap bubble. */
   mod.resource.script.create({
@@ -259,9 +316,9 @@ draw_set_alpha(ol_a);`,
       "inY",
       "inObj",
       "wobj",
-      "wake",
       "doom",
       "doomT",
+      "mus",
       "quiet",
       "fallSpr",
       "countRoom",
@@ -291,9 +348,9 @@ draw_set_alpha(ol_a);`,
         ${v.inY} = 0;
         ${v.inObj} = -1;
         ${v.wobj} = -1;
-        ${v.wake} = noone;
-        ${v.doom} = 0;
+        ${v.doom} = noone;
         ${v.doomT} = 0;
+        ${v.mus} = -1;
         ${v.quiet} = 0;
         ${v.fallSpr} = -1;
         ${v.countRoom} = -1;
@@ -361,25 +418,32 @@ draw_set_alpha(ol_a);`,
 
       // Before the game's own objects move: a player that just came back is put in place first.
       beginStep: ({ v, call }) => `
-        if (${v.wake} != noone) {
-          // Studio's activation has landed by now.
-          if (instance_exists(${v.wake})) {
-            ${v.o} = ${v.wake};
-            ${v.o}.persistent = global.online_softP;
-            if (${v.doom}) {
-              global.online_cansoft = 0;
-              with (${v.o}) { ${kill} }
-              ${v.had} = 1;
+        if (${v.doom} != noone) {
+          if (instance_exists(${v.doom})) {
+            global.online_cansoft = 0;
+            with (${v.doom}) { ${kill} }
+            ${v.had} = 1;
+          }
+          ${v.doom} = noone;
+        }
+        if (global.online_soft != noone) {
+          ${call("freeze")};
+          // Before the game reads the keys: a frozen player neither moves, jumps nor shoots. R,
+          // Escape, the function keys and this mod's own keys still work.
+          for (${v.k} = 8; ${v.k} < 256; ${v.k} += 1) {
+            if (${v.k} != 82 && ${v.k} != 27 && (${v.k} < 112 || ${v.k} > 123) && ${v.k} != ${v.keyBubble} && ${v.k} != ${v.keyReady}) {
+              if (keyboard_check(${v.k}) || keyboard_check_released(${v.k})) keyboard_clear(${v.k});
             }
           }
-          ${v.wake} = noone;
-          ${v.doom} = 0;
         }
         ${place(v, call)}
       `,
 
       // After the game's own movement and collisions: what happened this frame is settled.
       endStep: ({ v, call, send, engine }) => `
+        // Destroyed while frozen, by something other than the hooked death: a real death after all.
+        if (!instance_exists(global.online_soft)) global.online_soft = noone;
+        ${call("freeze")};
         ${v.who} = ${call("me")};
 
         if (room != ${v.lastRoom}) {
@@ -412,7 +476,7 @@ draw_set_alpha(ol_a);`,
         if (${v.who} != noone) {
           // Alive: popped, or the game made a new one (R, a reload) under the bubble.
           global.online_bub = 0;
-          global.online_soft = noone;
+          ${wake(v)}
           ${v.gone} = 0;
           if (${v.who}.vspeed * global.online_flip > 1 && sprite_exists(${v.who}.sprite_index)) ${v.fallSpr} = ${v.who}.sprite_index;
           // Where this room was come into, for Ready.
@@ -429,12 +493,11 @@ draw_set_alpha(ol_a);`,
           if (sprite_exists(${v.who}.sprite_index)) ${v.spr} = ${v.who}.sprite_index;
         } else if (global.online_soft != noone) {
           // In a bubble without dying. Nobody left here to pop it: the game's own death after all.
-          global.online_softT += 1;
           if (${v.mates} == 0 || !${v.optBubble}) ${v.doomT} += 1;
           else ${v.doomT} = 0;
           if (${v.doomT} > 15) {
             ${v.doomT} = 0;
-            ${v.doom} = 1;
+            ${v.doom} = global.online_soft;
             ${v.quiet} = 1;
             global.online_bub = 0;
             ${wake(v)}
@@ -462,9 +525,9 @@ draw_set_alpha(ol_a);`,
           }
         }
         if (global.online_bub == 1 && room != global.online_bubroom) {
-          // The game moved on without this player; a deactivated one stayed in the old room.
+          // The game moved on without this player.
           global.online_bub = 0;
-          global.online_soft = noone;
+          ${wake(v)}
         }
         if (global.online_grace > 0) global.online_grace -= 1;
         // What the kill hook reads: whether a death here can be a bubble instead.
@@ -733,6 +796,17 @@ draw_set_alpha(ol_a);`,
           if (${v.count} mod 50 == 0) ${send("coopSfx", '"tick"')}
           ${v.count} -= 1;
         } else if (${v.count} < 0) ${v.count} += 1;
+        ${
+          mod.engine === "gm8"
+            ? `// Never silent: a game that only plays a track it does not think is on gets it back here.
+        if (${v.count} == -1 && ${v.mus} >= 0) {
+          if (room == ${v.countRoom}) {
+            if (${call("music", "0")} < 0) sound_loop(${v.mus});
+          }
+          ${v.mus} = -1;
+        }`
+            : ""
+        }
       `,
 
       draw: ({ v, call, send, engine }) => `
@@ -890,11 +964,7 @@ draw_set_alpha(ol_a);`,
         // alive. From the very last thing drawn in the frame: seeded any earlier, the old room's
         // objects would go on taking numbers first.
         if (${v.count} == 1) {
-          if (global.online_soft != noone) {
-            ${wake(v)}
-            // Gone with the room, unless persistent, which GameMaker 8 has already restored.
-            ${v.wake} = noone;
-          }
+          ${wake(v)}
           global.online_bub = 0;
           ${v.had} = 0;
           ${v.count} = -40;
@@ -910,6 +980,13 @@ draw_set_alpha(ol_a);`,
             ${v.wobj} = ${v.inObj};
             ${v.wait} = 100;
             ${v.settle} = 3;
+          }
+          ${
+            mod.engine === "gm8"
+              ? `// The music too, from its start: the room's own code plays it again, even where a
+          // guard or another mod would keep a playing track going. endStep checks it did.
+          ${v.mus} = ${call("music", "1")};`
+              : ""
           }
           room_restart();
         }
