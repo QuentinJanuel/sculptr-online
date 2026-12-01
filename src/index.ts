@@ -671,6 +671,73 @@ draw_set_alpha(ol_a);`,
       lines.length > CHAT_HISTORY ? lines.slice(lines.length - CHAT_HISTORY) : lines;
   };
 
+  const heardChat = (who: string, text: string) => {
+    // Remembered whether or not they can be seen: the panel shows every message.
+    remember(who, text, false);
+    const remote = [...remotes.values()].find((other) => other.name === who);
+    if (remote && remote.slot !== null && remote.shown) {
+      mod.send("say", `${remote.slot} ${createText(printable(text), SAID)}`);
+    } else {
+      // Nobody to hang a bubble on: on the room page, or still loading.
+      note(`${who}: ${text}`);
+    }
+  };
+
+  // -- The room's chat ----------------------------------------------------------------------------
+
+  // In a host room, chat goes through the lobby the room page talks in (`chat-<room id>`, a name
+  // the host decides), so the page and every game in the room are one conversation.
+  let roomChat: Connection | null = null;
+  let roomChatLive = false;
+  const roomNames = new Map<string, string>();
+  const leaveRoomChat = () => {
+    roomChat?.pause();
+    roomChat = null;
+    roomChatLive = false;
+  };
+  const joinRoomChat = () => {
+    leaveRoomChat();
+    const room = identity.room;
+    if (!room) return;
+    const chat = connect({
+      url: () => serverUrl(`chat-${room.id}`),
+      hello: () => ({ ...hello(), skin: null }),
+      onMessage: (message) => {
+        // A connection already left behind has nothing more to say.
+        if (roomChat !== chat) return;
+        if (message.t === "welcome") {
+          roomChatLive = true;
+          roomNames.clear();
+          for (const peer of message.peers) roomNames.set(peer.id, peer.name);
+          sayUnsaid();
+        } else if (message.t === "join") {
+          roomNames.set(message.id, message.name);
+        } else if (message.t === "chat") {
+          const who = roomNames.get(message.id);
+          if (who) heardChat(who, message.text);
+        }
+      },
+      onOpen: () => {},
+      onClose: () => {
+        if (roomChat === chat) roomChatLive = false;
+      },
+    });
+    roomChat = chat;
+  };
+
+  // Lines waiting for a socket. get_string suspends the game, and a player who takes more than
+  // GAME_SILENCE_MS to type looks like a game that is gone, so the watchdog has closed both sockets
+  // by the time their line arrives; it goes out once the game is heard again and they reopen.
+  const unsaid: string[] = [];
+  const sayUnsaid = () => {
+    // One or the other, never both: friends on this version listen to both and would hear it twice.
+    // In a room, only the room's chat, or the room page would miss it.
+    const live = identity.room ? roomChatLive : panel.status.value === "live";
+    const via = identity.room ? roomChat : connection;
+    if (!live || !via) return;
+    for (const text of unsaid.splice(0)) via.send({ t: "chat", text });
+  };
+
   const kid = () => {
     defaultFrames ??= sliceSheet(fromBase64(defaultSheet.slice(defaultSheet.indexOf(",") + 1)));
     return defaultFrames;
@@ -818,13 +885,9 @@ draw_set_alpha(ol_a);`,
         return;
       }
       case "chat": {
+        // Still heard in a room: a friend on an older version of this mod only talks here.
         const remote = remotes.get(message.id);
-        if (!remote) return;
-        // Remembered before the visibility check below: somebody still waiting for a slot, or in
-        // another room, is someone whose message the panel should still show.
-        remember(remote.name, message.text, false);
-        if (remote.slot === null || !remote.shown) return;
-        mod.send("say", `${remote.slot} ${createText(printable(message.text), SAID)}`);
+        if (remote) heardChat(remote.name, message.text);
         return;
       }
       case "saved": {
@@ -875,14 +938,25 @@ draw_set_alpha(ol_a);`,
       quiet = false;
       console.log("[online] the game is back; rejoining the lobby");
     }
-    if (connection) connection.resume();
-    else if (!connecting) join();
+    if (connection) {
+      connection.resume();
+      roomChat?.resume();
+    } else if (!connecting) {
+      // What was said on the room page before this game, if the host passes it on.
+      const room = identity.room as { chat?: { from: string; text: string }[] } | null | undefined;
+      for (const { from, text } of room?.chat ?? []) {
+        remember(from, text, from === identity.account?.name);
+      }
+      join();
+      joinRoomChat();
+    }
   };
   setInterval(() => {
     if (quiet || !connection || Date.now() - lastContact <= GAME_SILENCE_MS) return;
     quiet = true;
     console.log("[online] the game has gone quiet; leaving the lobby until it is back");
     connection.pause();
+    roomChat?.pause();
   }, 2000);
 
   const join = () => {
@@ -899,6 +973,7 @@ draw_set_alpha(ol_a);`,
       onMessage,
       onOpen: () => {
         panel.status.value = "live";
+        sayUnsaid();
         if (announcedLoss) note(t().game.reconnected);
         announcedLoss = false;
       },
@@ -921,6 +996,8 @@ draw_set_alpha(ol_a);`,
     if (renamed) refreshPlayers();
     if (renamed || moved) {
       connection.reconnect();
+      joinRoomChat();
+      if (quiet) roomChat?.pause();
     } else if (reskinned) {
       connection.send({ t: "skin", skin: next.skin ? toBase64(next.skin.sheet) : null });
     }
@@ -976,7 +1053,8 @@ draw_set_alpha(ol_a);`,
   mod.on("chat", (text) => {
     remember(me(), text, true);
     mod.send("mine", createText(printable(text), SAID));
-    connection?.send({ t: "chat", text });
+    unsaid.push(text);
+    sayUnsaid();
   });
 
   /** The key the panel holds, told to the game. The GML only ever has a default baked in. */
