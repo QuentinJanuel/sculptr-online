@@ -7,7 +7,7 @@ import {
   type UiTone,
 } from "@sculptr/sdk";
 import { findSaveModel, type SaveModel } from "@sculptr/detect";
-import { analyze, type CoopModel } from "./analyze";
+import { analyze, attempt, type CoopModel } from "./analyze";
 import { initGlobals, installCoop } from "./coop";
 import { coopText } from "./coop-text";
 import { startSession, type CoopSettings } from "./session";
@@ -608,11 +608,11 @@ draw_set_alpha(ol_a);`,
   });
 
   const shared: SharedSaves | null = saves
-    ? installSharedSaves(mod, saves, panel.shareSaves.value)
+    ? attempt("shared saves", () => installSharedSaves(mod, saves, panel.shareSaves.value), null)
     : null;
   panel.sharing.value = shared !== null;
   panel.onShareSavesChanged((on) => shared?.setEnabled(on));
-  installCoop(mod, model);
+  attempt("co-op", () => installCoop(mod, model), undefined);
 
   // -- JavaScript --------------------------------------------------------------------------------
 
@@ -1101,6 +1101,22 @@ draw_set_alpha(ol_a);`,
   });
 };
 
+/** Co-op with nothing found to play with: seeing each other, chat and saves still work. */
+const NO_COOP: CoopModel = {
+  lookup: "",
+  bullet: null,
+  targets: [],
+  saves: [],
+  reload: null,
+  airJump: null,
+  kill: null,
+  deadVar: null,
+};
+
+/** A list for the log, which a game with hundreds of candidates would flood. */
+const some = (names: string[]): string =>
+  names.length === 0 ? "-" : names.slice(0, 12).join(", ") + (names.length > 12 ? ` and ${names.length - 12} more` : "");
+
 /**
  * How loudly the badge at the top says each status. The words are in `i18n.ts`: they are the only
  * part that changes with the player's language, and how loud a status is does not.
@@ -1121,9 +1137,15 @@ export default createMod((mod) => {
   // emits while its panel window is still opening is delivered now (see the desktop's
   // `patchPanels`), but a panel that never needed the correction cannot be caught by the next bug
   // of that shape either.
-  const key = lobbyKey(mod.content);
-  const model = findSaveModel(mod.content);
-  const player = key === null ? null : findPlayer(mod.content, model.ok ? model.value.players : []);
+  const key = attempt("playing online", () => lobbyKey(mod.content), null);
+  const model = attempt("shared saves", () => findSaveModel(mod.content), {
+    ok: false as const,
+    error: "reading this game's saves failed",
+  });
+  const player =
+    key === null
+      ? null
+      : attempt("playing online", () => findPlayer(mod.content, model.ok ? model.value.players : []), null);
 
   const chatKey = mod.ui.state("Space", { persist: "chatKey" });
   const shareSaves = mod.ui.state(true, { persist: "shareSaves" });
@@ -1140,7 +1162,10 @@ export default createMod((mod) => {
   const fade = mod.ui.state(true, { persist: "fade" });
   const sounds = mod.ui.state(true, { persist: "sounds" });
   const tally = mod.ui.state({ deaths: 0, rescues: 0 });
-  const coop = key !== null && player !== null ? analyze(mod.content, player, model.ok ? model.value : null) : null;
+  const coop =
+    key !== null && player !== null
+      ? attempt("co-op", () => analyze(mod.content, player, model.ok ? model.value : null), NO_COOP)
+      : null;
   let onCoop: () => void = () => {};
 
   // `install` owns the channel to the game, so it hands back the one thing this side needs: a way
@@ -1265,8 +1290,8 @@ export default createMod((mod) => {
     `[online] player ${player.objects.join(", ")}, drawn at ${player.xscale} x ${player.yscale}`,
   );
   console.log(
-    `[online] bullet ${coop.bullet}, shootable ${coop.targets.join(", ") || "-"}, ` +
-      `saves ${coop.saves.join(", ") || "-"}, reload ${coop.reload}, air jump ${coop.airJump}, ` +
+    `[online] bullet ${coop.bullet}, may be shot ${some(coop.targets)}, ` +
+      `saves ${some(coop.saves)}, reload ${coop.reload}, air jump ${coop.airJump}, ` +
       `kill ${coop.kill}, dead flag ${coop.deadVar}`,
   );
   install(mod, key, player, model.ok ? model.value : null, coop, {

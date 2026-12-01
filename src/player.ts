@@ -58,18 +58,25 @@ export const findPlayer = function (
     }
   }
 
+  // The scale is read from whichever player object exists, so only a variable every one of them
+  // sets will do; one this cannot look into (detect names some by index) sets none.
+  const setBy = objects.map((name) => {
+    const set = new Set<string>();
+    const object = content.objects.find((one) => one.name === name);
+    for (const stmt of walk(object?.events.create ?? [])) {
+      if (stmt.k === "assign" && stmt.target.k === "var" && stmt.target.scope === "self") {
+        set.add(stmt.target.name);
+      }
+    }
+    return set;
+  });
+  const created = new Set([...setBy[0]!].filter((name) => setBy.every((set) => set.has(name))));
+
   let xscale = "image_xscale";
   let yscale = "image_yscale";
   for (const name of objects) {
     const object = content.objects.find((one) => one.name === name);
     if (!object?.events.draw) continue;
-
-    const created = new Set<string>();
-    for (const stmt of walk(object.events.create ?? [])) {
-      if (stmt.k === "assign" && stmt.target.k === "var" && stmt.target.scope === "self") {
-        created.add(stmt.target.name);
-      }
-    }
     const safe = (expr: Expr): string | null => print(expr, created, assignedGlobals);
 
     for (const stmt of walk(object.events.draw)) {

@@ -10,10 +10,17 @@ import type { SaveModel } from "@sculptr/detect";
 import type { PlayerModel } from "./player";
 
 export interface CoopModel {
+  /**
+   * GML for the co-op object's Create, before anything below is used: finds the game's objects by
+   * their position in the game's list rather than by name, and fills `BULLET`, `TARGETS` and
+   * `SAVES` (see `references`).
+   */
+  lookup: string;
+  /** The player's bullet, by name, for the log; null when there is none. In GML it is `BULLET`. */
   bullet: string | null;
-  /** Objects with a collision event against the bullet, saves excluded. */
+  /** Objects that may react to being shot, by name, for the log. Which do is decided as the game runs. */
   targets: string[];
-  /** Objects a friend's shot must never touch. */
+  /** Objects a friend's shot may never touch, by name, for the log. Decided as the game runs too. */
   saves: string[];
   /** GML that reloads the player's save, as the game's R key does. */
   reload: string | null;
@@ -24,6 +31,15 @@ export interface CoopModel {
   /** For a game that keeps the dead player around: its own variable saying so. */
   deadVar: string | null;
 }
+
+/** The bullet's object index, or -1. */
+export const BULLET = "global.online_bullet";
+/** Arrays of object indices, and how many each holds. */
+export const TARGETS = "global.online_tg";
+export const TARGET_COUNT = "global.online_ntg";
+export const SAVES = "global.online_sv";
+export const SAVE_COUNT = "global.online_nsv";
+const MAX_TARGETS = 250;
 
 const BULLET_NAME = /^(obj_?|o_?)?(player_?|kid_?)?bullet$/iu;
 const SAVE_NAME = /save/iu;
@@ -38,6 +54,71 @@ const DEAD_VAR = /^(is_?)?dead$/iu;
 const R_KEY = 82;
 /** `event_user(n)` is `Other_(10 + n)`. */
 const USER_EVENT = 10;
+const KEYWORDS = new Set(
+  "if then else while do until for repeat switch case default break continue with exit return var globalvar begin end not and or xor div mod self other all noone global true false pi".split(" "),
+);
+
+/** Whether GML can name this script or variable as written. */
+export const gmlName = (name: string): boolean => /^[A-Za-z_]\w*$/u.test(name) && !KEYWORDS.has(name);
+
+/** One object that may be in `TARGETS` or `SAVES`: `n` is the object index its collision event is
+ *  against, which has to be the bullet's; -1 for one taken by its name alone. */
+interface Candidate {
+  object: string;
+  n: number;
+  saves: boolean;
+}
+
+/**
+ * The GML that finds the game's objects while it runs.
+ *
+ * Never by name: a name can be anything the IDE allowed ("boss test", "switch", a name that is
+ * also a sprite's). Nor by its position in `content.objects` taken as an index: that list leaves out
+ * deleted objects, and nearly every GameMaker 8 game has hundreds, while a collision event's number
+ * is the real index. So the n-th object in the list is the n-th index for which `object_exists`,
+ * and a collision event counts once the game itself says whose index the bullet has.
+ */
+const references = function (
+  objects: readonly string[],
+  bullet: string | null,
+  candidates: readonly Candidate[],
+  /** Other objects the GML finds as `global.online_ix[<its position in objects>]`. */
+  also: readonly string[] = [],
+): string {
+  const at = (name: string) => objects.indexOf(name);
+  const ix = (index: number) => `global.online_ix[${index}]`;
+  const known = candidates.filter((c) => at(c.object) >= 0);
+  const wanted = [...(bullet === null ? [] : [bullet]), ...known.map((c) => c.object), ...also].map(at).filter(
+    (index) => index >= 0,
+  );
+  const last = Math.max(-1, ...wanted);
+  const push = (list: string, count: string, index: number) =>
+    `{ ${list}[${count}] = ${ix(index)}; ${count} += 1; }`;
+  return `${BULLET} = -1;
+${TARGET_COUNT} = 0;
+${SAVE_COUNT} = 0;
+${
+  last < 0
+    ? ""
+    : `for (global.online_k = 0; global.online_k <= ${last}; global.online_k += 1) global.online_ix[global.online_k] = -1;
+global.online_n = -1;
+for (global.online_k = 0; global.online_n < ${last} && global.online_k < 100000; global.online_k += 1) {
+  if (object_exists(global.online_k)) {
+    global.online_n += 1;
+    global.online_ix[global.online_n] = global.online_k;
+  }
+}
+${bullet !== null && at(bullet) >= 0 ? `${BULLET} = ${ix(at(bullet))};` : ""}
+${known
+  .map((c) => {
+    const when = c.n < 0 ? `${ix(at(c.object))} >= 0` : `${ix(at(c.object))} >= 0 && ${BULLET} == ${c.n}`;
+    return c.saves
+      ? `if (${when}) ${push(SAVES, SAVE_COUNT, at(c.object))}`
+      : `if (${when} && ${TARGET_COUNT} < ${MAX_TARGETS}) ${push(TARGETS, TARGET_COUNT, at(c.object))}`;
+  })
+  .join("\n")}`
+}`;
+};
 
 const calls = function* (block: Block): Generator<CallExpr> {
   const expr = function* (e: Expr): Generator<CallExpr> {
@@ -53,12 +134,8 @@ const calls = function* (block: Block): Generator<CallExpr> {
   }
 };
 
-const assetName = function (e: Expr | undefined, content: GameContent): string | null {
-  if (!e) return null;
-  if (e.k === "asset") return e.name;
-  if (e.k === "number") return content.objects[e.value]?.name || null;
-  return null;
-};
+/** An object named in code. Not a number: that is a real index, which the list cannot be read by. */
+const assetName = (e: Expr | undefined): string | null => (e?.k === "asset" ? e.name : null);
 
 const findBullet = function (content: GameContent): number {
   const named = content.objects.findIndex((object) => BULLET_NAME.test(object.name));
@@ -71,13 +148,13 @@ const findBullet = function (content: GameContent): number {
       const counted: string[] = [];
       const look = (e: Expr): void => {
         if (e.k === "call" && e.name === "instance_number") {
-          const name = assetName(e.args[0], content);
+          const name = assetName(e.args[0]);
           if (name) counted.push(name);
         } else if (e.k === "op") e.args.forEach(look);
       };
       look(stmt.cond);
       for (const call of calls(stmt.then)) {
-        const made = call.name === "instance_create" ? assetName(call.args[2], content) : null;
+        const made = call.name === "instance_create" ? assetName(call.args[2]) : null;
         if (made && counted.includes(made) && /bullet|shot/iu.test(made)) {
           return content.objects.findIndex((object) => object.name === made);
         }
@@ -87,107 +164,152 @@ const findBullet = function (content: GameContent): number {
   return -1;
 };
 
+/**
+ * `run()`, or `fallback` with a warning naming what is off and why. Each feature is worked out and
+ * installed through this, so a game this mod does not understand loses that feature and keeps the
+ * rest -- the GML is written before the game runs, so a mistake that reaches it stops the game.
+ */
+export const attempt = function <T>(feature: string, run: () => T, fallback: T): T {
+  try {
+    return run();
+  } catch (error) {
+    console.warn(`[online] ${feature} is off in this game:`, error);
+    return fallback;
+  }
+};
+
 export const analyze = function (
   content: GameContent,
   player: PlayerModel,
   saves: SaveModel | null,
 ): CoopModel {
-  const bulletIndex = findBullet(content);
-  const bullet = content.objects[bulletIndex]?.name ?? null;
-
-  // Scripts that save: the ones holding the lines detect found, and whatever calls those.
-  const writes = new Set(saves?.positionWrites ?? []);
-  const saving = new Set(
-    content.scripts.filter((s) => [...walk(s.body)].some((stmt) => writes.has(stmt))).map((s) => s.name),
-  );
-  const callsSave = (block: Block) =>
-    [...calls(block)].some((call) => saving.has(call.name) || /^(scr_?)?(save_?game|savedata_?save)$/iu.test(call.name));
-  for (let grew = true; grew; ) {
-    grew = false;
-    for (const script of content.scripts) {
-      if (!saving.has(script.name) && callsSave(script.body)) {
-        saving.add(script.name);
-        grew = true;
-      }
-    }
-  }
+  const objectNames = content.objects.map((o) => o.name);
+  const bulletAt = attempt("friends' shots", () => findBullet(content), -1);
+  const bullet = objectNames[bulletAt] ?? null;
 
   const events = content.events.flatMap((event) => {
     const match = EVENT.exec(event.name);
     return match ? [{ object: match[1]!, kind: match[2]!, n: Number(match[3]), body: event.body }] : [];
   });
 
-  const targets: string[] = [];
-  const saveObjects = new Set(
-    content.objects.map((o) => o.name).filter((name) => SAVE_NAME.test(name)),
-  );
-  for (const hit of events) {
-    if (hit.kind !== "Collision" || hit.n !== bulletIndex) continue;
-    const userEvents = [...calls(hit.body)]
-      .filter((call) => call.name === "event_user" && call.args[0]?.k === "number")
-      .map((call) => USER_EVENT + (call.args[0] as { value: number }).value);
-    const reached = [
-      hit.body,
-      ...events
-        .filter((e) => e.object === hit.object && e.kind === "Other" && userEvents.includes(e.n))
-        .map((e) => e.body),
-    ];
-    if (reached.some(callsSave)) saveObjects.add(hit.object);
-    targets.push(hit.object);
-  }
+  const candidates = attempt(
+    "shooting what a friend shot",
+    () => {
+      // Scripts that save: the ones holding the lines detect found, and whatever calls those.
+      const writes = new Set(saves?.positionWrites ?? []);
+      const saving = new Set(
+        content.scripts.filter((s) => [...walk(s.body)].some((stmt) => writes.has(stmt))).map((s) => s.name),
+      );
+      const callsSave = (block: Block) =>
+        [...calls(block)].some((call) => saving.has(call.name) || /^(scr_?)?(save_?game|savedata_?save)$/iu.test(call.name));
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const script of content.scripts) {
+          if (!saving.has(script.name) && callsSave(script.body)) {
+            saving.add(script.name);
+            grew = true;
+          }
+        }
+      }
 
-  if (events.length === 0) {
-    targets.push(...content.objects.map((o) => o.name).filter((name) => TARGET_NAME.test(name)));
-  }
-
-  const onR = events.find((e) => e.kind === "KeyPress" && e.n === R_KEY);
-  // Else the script an engine reloads with: known by what detect saw it do, or by its name and the
-  // room change in it. Only one that takes no arguments, which this can call as the game does.
-  const load = content.scripts.find(
-    (s) =>
-      (saves?.loads.includes(s.name) ||
-        (LOAD_NAME.test(s.name) && [...calls(s.body)].some((call) => call.name === "room_goto"))) &&
-      highestArgument(s.body) < 0,
+      const named = objectNames.filter((name) => SAVE_NAME.test(name));
+      const found: Candidate[] = named.map((object) => ({ object, n: -1, saves: true }));
+      if (bullet === null) return found;
+      for (const hit of events) {
+        // The list position is the lowest index the bullet can have: deleted objects only add to it.
+        if (hit.kind !== "Collision" || hit.n < bulletAt || named.includes(hit.object)) continue;
+        if (hit.object === bullet || player.objects.includes(hit.object)) continue;
+        const userEvents = [...calls(hit.body)]
+          .filter((call) => call.name === "event_user" && call.args[0]?.k === "number")
+          .map((call) => USER_EVENT + (call.args[0] as { value: number }).value);
+        const reached = [
+          hit.body,
+          ...events
+            .filter((e) => e.object === hit.object && e.kind === "Other" && userEvents.includes(e.n))
+            .map((e) => e.body),
+        ];
+        found.push({ object: hit.object, n: hit.n, saves: reached.some(callsSave) });
+      }
+      if (events.length === 0) {
+        for (const object of objectNames) {
+          if (TARGET_NAME.test(object) && !named.includes(object)) found.push({ object, n: -1, saves: false });
+        }
+      }
+      return found;
+    },
+    [],
   );
-  const reload = onR
-    ? `with (${onR.object}) event_perform(ev_keypress, ${R_KEY});`
-    : load
-      ? `${load.name}();`
+
+  const reloadAt = attempt(
+    "the rescue bubble",
+    () => {
+      const onR = events.find((e) => e.kind === "KeyPress" && e.n === R_KEY);
+      if (onR && objectNames.includes(onR.object)) return { object: onR.object, script: null };
+      // Else the script an engine reloads with: known by what detect saw it do, or by its name and
+      // the room change in it. Only one that takes no arguments, which this can call as the game does.
+      const load = content.scripts.find(
+        (s) =>
+          gmlName(s.name) &&
+          (saves?.loads.includes(s.name) ||
+            (LOAD_NAME.test(s.name) && [...calls(s.body)].some((call) => call.name === "room_goto"))) &&
+          highestArgument(s.body) < 0,
+      );
+      return load ? { object: null, script: load.name } : null;
+    },
+    null,
+  );
+  const lookup = references(objectNames, bullet, candidates, reloadAt?.object ? [reloadAt.object] : []);
+  const reload = reloadAt?.object
+    ? `if (global.online_ix[${objectNames.indexOf(reloadAt.object)}] >= 0) with (global.online_ix[${objectNames.indexOf(reloadAt.object)}]) event_perform(ev_keypress, ${R_KEY});`
+    : reloadAt?.script
+      ? `${reloadAt.script}();`
       : null;
 
-  // The player's variables, as its Create event and the scripts that one calls set them: reading
-  // one that was never set stops a GameMaker 8 game.
-  let airJump: string | null = null;
-  let deadVar: string | null = null;
-  const seen = new Set<string>();
-  const created = (block: Block): void => {
-    for (const stmt of walk(block)) {
-      if (stmt.k !== "assign" || stmt.target.k !== "var" || stmt.target.scope !== "self") continue;
-      if (AIR_JUMP.test(stmt.target.name)) airJump = stmt.target.name;
-      if (DEAD_VAR.test(stmt.target.name)) deadVar = stmt.target.name;
-    }
-    for (const call of calls(block)) {
-      const script = content.scripts.find((s) => s.name === call.name);
-      if (script && !seen.has(script.name)) {
-        seen.add(script.name);
-        created(script.body);
-      }
-    }
-  };
-  for (const object of content.objects) {
-    if (player.objects.includes(object.name)) created(object.events.create ?? []);
-  }
+  // The player's variables, as each player object's Create event and the scripts it calls set them:
+  // reading one that was never set stops a GameMaker 8 game, so a variable this reads has to be set
+  // by every player object. One this only writes may come from any of them.
+  const vars = attempt(
+    "the player's own variables",
+    () => {
+      const setBy = player.objects.map((name) => {
+        const object = content.objects.find((one) => one.name === name);
+        if (!object) return null;
+        const set = new Set<string>();
+        const seen = new Set<string>();
+        const created = (block: Block): void => {
+          for (const stmt of walk(block)) {
+            if (stmt.k === "assign" && stmt.target.k === "var" && stmt.target.scope === "self") set.add(stmt.target.name);
+          }
+          for (const call of calls(block)) {
+            const script = content.scripts.find((s) => s.name === call.name);
+            if (script && !seen.has(script.name)) {
+              seen.add(script.name);
+              created(script.body);
+            }
+          }
+        };
+        created(object.events.create ?? []);
+        return set;
+      });
+      const any = setBy.flatMap((set) => [...(set ?? [])]);
+      const every = (name: string) => setBy.every((set) => set?.has(name));
+      return {
+        airJump: any.find((name) => AIR_JUMP.test(name) && gmlName(name)) ?? null,
+        deadVar: any.find((name) => DEAD_VAR.test(name) && gmlName(name) && every(name)) ?? null,
+      };
+    },
+    { airJump: null, deadVar: null },
+  );
 
-  const kill = content.scripts.find((s) => KILL_NAME.test(s.name) && highestArgument(s.body) < 0);
+  const kill = content.scripts.find((s) => KILL_NAME.test(s.name) && gmlName(s.name) && highestArgument(s.body) < 0);
 
-  const objects = new Set(content.objects.map((o) => o.name));
   return {
+    lookup,
     bullet,
-    targets: targets.filter((name) => objects.has(name) && !saveObjects.has(name)).slice(0, 40),
-    saves: [...saveObjects].filter((name) => objects.has(name)),
+    targets: candidates.filter((c) => !c.saves).map((c) => c.object),
+    saves: candidates.filter((c) => c.saves).map((c) => c.object),
     reload,
-    airJump,
+    ...vars,
     kill: kill?.name ?? null,
-    deadVar,
   };
 };

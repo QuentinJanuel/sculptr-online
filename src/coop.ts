@@ -37,7 +37,7 @@
  */
 
 import type { Mod } from "@sculptr/sdk";
-import type { CoopModel } from "./analyze";
+import { attempt, BULLET, type CoopModel, SAVE_COUNT, SAVES, TARGET_COUNT, TARGETS } from "./analyze";
 import { GLYPH, installArt } from "./art";
 
 export const SLOTS = 16;
@@ -84,7 +84,9 @@ export const installCoop = function (mod: Mod, model: CoopModel): void {
   // What the frozen player collides with: one pixel, a hundred thousand pixels away from it.
   const nomask = mod.resource.sprite.create("nomask", { origin: { x: 100000, y: 100000 } });
   nomask.load([PIXEL]).catch((error: unknown) => console.warn("[online] the frozen player keeps its mask:", error));
-  const bullet = model.bullet;
+  /** GML for the bullet's object index. Every use is behind `BULLET >= 0`: the game may turn
+   *  out not to have the object the analysis expected. */
+  const bullet = model.bullet === null ? null : BULLET;
   const file = mod.scratchPath("coop.txt");
   /** What has to happen after a reload. Kept in a file too, because in many games reloading is a
    *  `game_restart()`, which wipes this object and every global. */
@@ -94,8 +96,6 @@ export const installCoop = function (mod: Mod, model: CoopModel): void {
 ${PENDING.map((name) => `file_text_write_real(${v.pend}, ${v[name]}); file_text_writeln(${v.pend});`).join("\n")}
 file_text_close(${v.pend});`;
 
-  /** Whether a death can be skipped (see the file comment). */
-  const soft = model.kill !== null && model.deadVar === null;
   const kill = model.kill === null ? "" : `${model.kill}();`;
 
   /** Holds the frozen player in place, unseen and touching nothing. Every frame, because its
@@ -133,15 +133,24 @@ global.online_bub = ${a.why};
 ${call("freeze")};`,
   });
 
-  if (soft) {
-    mod.resource.script.hook(model.kill!, ({ original, call }) => `
+  /** Whether a death can be skipped (see the file comment): only once its script is hooked. */
+  const soft =
+    model.kill !== null &&
+    model.deadVar === null &&
+    attempt(
+      "staying in the game while in a bubble",
+      () => {
+        mod.resource.script.hook(model.kill!, ({ original, call }) => `
 // Just popped: a moment to get clear of whatever is there.
 if (global.online_grace > 0) exit;
 if (global.online_soft == noone && global.online_cansoft) ${call("soften", call("me"), "2")};
 // Already frozen: a second hit, or one it could not dodge.
 if (global.online_soft != noone) exit;
 return ${original.call()};`);
-  }
+        return true;
+      },
+      false,
+    );
 
   /** Out of a soft bubble: the player is itself again. */
   const wake = (v: Record<"o", string>) => `${v.o} = global.online_soft;
@@ -275,6 +284,8 @@ draw_set_alpha(ol_a);`,
       "shot",
       "rid",
       "rlife",
+      // What each of my flying bullets touched last, so passing through a switch counts once.
+      "tlast",
       "gkey",
       "gx",
       "gy",
@@ -385,6 +396,7 @@ draw_set_alpha(ol_a);`,
         }
         for (${v.i} = 0; ${v.i} < ${TRACKED}; ${v.i} += 1) {
           ${v.tid}[${v.i}] = noone;
+          ${v.tlast}[${v.i}] = noone;
           ${v.tn}[${v.i}] = 0;
           ${v.tx}[${v.i}] = 0;
           ${v.ty}[${v.i}] = 0;
@@ -413,6 +425,7 @@ draw_set_alpha(ol_a);`,
         }
         for (${v.i} = 0; ${v.i} < ${WORDS.length}; ${v.i} += 1) ${v.word}[${v.i}] = "";
         ${initGlobals}
+        ${model.lookup}
         ${send("coopReady")}
       `,
 
@@ -675,6 +688,7 @@ draw_set_alpha(ol_a);`,
         ${
           bullet
             ? `
+        if (${bullet} >= 0) {
         // Replayed shots have had their two frames.
         for (${v.i} = 0; ${v.i} < ${TRACKED}; ${v.i} += 1) {
           if (${v.rlife}[${v.i}] > 0) {
@@ -685,24 +699,30 @@ draw_set_alpha(ol_a);`,
             }
           }
         }
-        // My shots that ended this frame: say where, and against what.
+        // My shots that ended this frame, or touched something new and flew on (many switches do
+        // not stop a bullet): say where, and against what.
         if (sprite_exists(object_get_sprite(${bullet}))) mask_index = object_get_sprite(${bullet});
         for (${v.i} = 0; ${v.i} < ${TRACKED}; ${v.i} += 1) {
           if (${v.tid}[${v.i}] != noone) {
-            if (!instance_exists(${v.tid}[${v.i}])) {
+            ${v.n} = !instance_exists(${v.tid}[${v.i}]);
+            if (${v.n}) {
               ${v.hx} = ${v.tx}[${v.i}] + ${v.th}[${v.i}];
               ${v.hy} = ${v.ty}[${v.i}] + ${v.tv}[${v.i}];
-              ${v.ht} = -1;
-              ${v.ax} = 0;
-              ${v.ay} = 0;
-              ${model.targets
-                .map(
-                  (target, index) => `if (${v.ht} < 0) {
-                ${v.o} = instance_place(${v.hx}, ${v.hy}, ${target});
-                if (${v.o} != noone) { ${v.ht} = ${index}; ${v.ax} = ${v.hx} - ${v.o}.x; ${v.ay} = ${v.hy} - ${v.o}.y; }
-              }`,
-                )
-                .join("\n              ")}
+            } else {
+              ${v.hx} = ${v.tid}[${v.i}].x;
+              ${v.hy} = ${v.tid}[${v.i}].y;
+            }
+            ${v.ht} = -1;
+            ${v.ax} = 0;
+            ${v.ay} = 0;
+            ${v.d} = noone;
+            for (${v.j} = 0; ${v.j} < ${TARGET_COUNT}; ${v.j} += 1) {
+              if (${v.ht} < 0) {
+                ${v.o} = instance_place(${v.hx}, ${v.hy}, ${TARGETS}[${v.j}]);
+                if (${v.o} != noone) { ${v.ht} = ${v.j}; ${v.d} = ${v.o}; ${v.ax} = ${v.hx} - ${v.o}.x; ${v.ay} = ${v.hy} - ${v.o}.y; }
+              }
+            }
+            if (${v.n}) {
               if (${v.who} != noone) {
                 ${send(
                   "coopHit",
@@ -714,6 +734,16 @@ draw_set_alpha(ol_a);`,
               }
               ${v.tid}[${v.i}] = noone;
             } else {
+              if (${v.d} != noone && ${v.d} != ${v.tlast}[${v.i}] && ${v.who} != noone) {
+                ${send(
+                  "coopThrough",
+                  [v.tn, v.tx, v.ty, v.th, v.tv]
+                    .map((name) => `string(${name}[${v.i}])`)
+                    .concat([`string(${v.ht})`, `string(${v.ax})`, `string(${v.ay})`])
+                    .join(' + " " + '),
+                )}
+              }
+              ${v.tlast}[${v.i}] = ${v.d};
               ${v.tx}[${v.i}] = ${v.tid}[${v.i}].x;
               ${v.ty}[${v.i}] = ${v.tid}[${v.i}].y;
               ${v.th}[${v.i}] = ${v.tid}[${v.i}].hspeed;
@@ -755,6 +785,7 @@ draw_set_alpha(ol_a);`,
             if (${v.n} == 0 && ${v.j} >= 0) {
               ${v.shot} = (${v.shot} + 1) mod 100000;
               ${v.tid}[${v.j}] = ${v.o};
+              ${v.tlast}[${v.j}] = noone;
               ${v.tn}[${v.j}] = ${v.shot};
               ${v.tx}[${v.j}] = ${v.o}.x;
               ${v.ty}[${v.j}] = ${v.o}.y;
@@ -766,6 +797,7 @@ draw_set_alpha(ol_a);`,
               )}
             }
           }
+        }
         }`
             : ""
         }
@@ -836,7 +868,7 @@ draw_set_alpha(ol_a);`,
         ${
           bullet
             ? `for (${v.i} = 0; ${v.i} < ${GHOSTS}; ${v.i} += 1) {
-          if (${v.gkey}[${v.i}] >= 0) {
+          if (${v.gkey}[${v.i}] >= 0 && ${bullet} >= 0) {
             ${v.o} = object_get_sprite(${bullet});
             draw_set_alpha(0.35);
             draw_set_color(c_aqua);
@@ -1041,7 +1073,7 @@ draw_set_alpha(ol_a);`,
           }
         }
       `,
-      // "<slot> <n> <x> <y> <hspeed> <vspeed> <target> <dx> <dy>": that shot ended there.
+      // "<slot> <n> <x> <y> <hspeed> <vspeed> <target> <dx> <dy> <flying>": that shot hit there.
       coopLand: ({ v, payload, call }) =>
         bullet
           ? `
@@ -1053,20 +1085,16 @@ draw_set_alpha(ol_a);`,
         ${v.ht} = real(${call("field", payload, "7")});
         ${v.ax} = real(${call("field", payload, "8")});
         ${v.ay} = real(${call("field", payload, "9")});
-        for (${v.i} = 0; ${v.i} < ${GHOSTS}; ${v.i} += 1) if (${v.gkey}[${v.i}] == ${v.key}) ${v.gkey}[${v.i}] = -1;
-        if (${v.optBullets}) {
+        if (real(${call("field", payload, "10")}) == 0) for (${v.i} = 0; ${v.i} < ${GHOSTS}; ${v.i} += 1) if (${v.gkey}[${v.i}] == ${v.key}) ${v.gkey}[${v.i}] = -1;
+        if (${v.optBullets} && ${bullet} >= 0) {
           // Against the same thing on this screen, which may not be where it is on theirs.
-          ${model.targets
-            .map(
-              (target, index) => `if (${v.ht} == ${index}) {
-            if (instance_exists(${target})) {
-              ${v.o} = instance_nearest(${v.hx} + ${v.hh}, ${v.hy} + ${v.hv}, ${target});
+          if (${v.ht} >= 0 && ${v.ht} < ${TARGET_COUNT}) {
+            if (instance_exists(${TARGETS}[${v.ht}])) {
+              ${v.o} = instance_nearest(${v.hx} + ${v.hh}, ${v.hy} + ${v.hv}, ${TARGETS}[${v.ht}]);
               ${v.hx} = ${v.o}.x + ${v.ax} - ${v.hh};
               ${v.hy} = ${v.o}.y + ${v.ay} - ${v.hv};
             }
-          }`,
-            )
-            .join("\n          ")}
+          }
           ${v.j} = -1;
           for (${v.i} = 0; ${v.i} < ${TRACKED}; ${v.i} += 1) if (${v.rid}[${v.i}] == noone) ${v.j} = ${v.i};
           if (${v.j} >= 0) {
@@ -1080,12 +1108,9 @@ draw_set_alpha(ol_a);`,
             ${v.rlife}[${v.j}] = 2;
             ${v.n} = 0;
             with (${v.o}) {
-              ${model.saves
-                .map(
-                  (save) =>
-                    `if (place_meeting(x, y, ${save}) || place_meeting(x + hspeed, y + vspeed, ${save})) other.${v.n} = 1;`,
-                )
-                .join("\n              ")}
+              for (global.online_k = 0; global.online_k < ${SAVE_COUNT}; global.online_k += 1) {
+                if (place_meeting(x, y, ${SAVES}[global.online_k]) || place_meeting(x + hspeed, y + vspeed, ${SAVES}[global.online_k])) other.${v.n} = 1;
+              }
               if (other.${v.n}) instance_destroy();
             }
             if (!${v.n}) {

@@ -44,6 +44,7 @@
 
 import type { Mod } from "@sculptr/sdk";
 import type { SaveModel } from "@sculptr/detect";
+import { attempt } from "./analyze";
 
 const ANCHOR_TOLERANCE = 8;
 /** A move this big in one step is the game placing the player, not the player walking. */
@@ -203,7 +204,8 @@ ${call("shPersist")};`,
   // The player's own save. Runs once per line that stores the position, so several times a save;
   // the JavaScript side sends one.
   for (const write of model.positionWrites) {
-    mod.resource.script.insert({
+    // One line this cannot reach is one save fewer shared, not a broken install.
+    attempt("sharing one of this game's saves", () => mod.resource.script.insert({
       at: write,
       place: "after",
       body: ({ call, send }) => `
@@ -233,12 +235,12 @@ ${call("shPersist")};`,
           }
         }
       `,
-    });
+    }), undefined);
   }
 
   // A reload through the game's own load routine: the moment IWPO used.
   for (const load of model.loads) {
-    mod.resource.script.hook(load, ({ original, call }) => `
+    attempt(`following the game's reload through ${load}`, () => mod.resource.script.hook(load, ({ original, call }) => `
         var sh_result, sh_player;
         sh_result = ${original.call()};
         sh_player = ${call("me")};
@@ -251,7 +253,7 @@ ${call("shPersist")};`,
           else ${call("shPersist")};
         }
         return sh_result;
-      `);
+      `), undefined);
   }
 
   mod.resource.object.create({

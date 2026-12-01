@@ -25,6 +25,7 @@
     "dev": "concurrently -k \"vite build --watch --mode development\" \"vite preview\"",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
+    "check": "node src/analyze.check.ts",
     "prepublishOnly": "vite build"
   },
   "devDependencies": {
