@@ -133,6 +133,8 @@ export const startSession = function (
   mod.on("coopReady", refresh);
   mod.on("coopFire", (payload) => say(`f ${payload}`));
   mod.on("coopHit", (payload) => say(`l ${payload}`));
+  // The same for a shot that flew on; a kind of its own, which older versions ignore.
+  mod.on("coopThrough", (payload) => say(`t ${payload}`));
   mod.on("coopPing", (payload) => {
     sound("ping");
     say(`p ${payload}`);
@@ -166,7 +168,7 @@ export const startSession = function (
     rescued(by.name, options.me(), x, y);
   });
 
-  const sizes: Record<string, number> = { f: 5, l: 8, p: 2, d: 2, r: 1, go: 1 };
+  const sizes: Record<string, number> = { f: 5, l: 8, t: 8, p: 2, d: 2, r: 1, go: 1 };
 
   return {
     refresh,
@@ -223,7 +225,8 @@ export const startSession = function (
           sound("ping");
           mod.send("coopLook", `${from.slot} ${args}`);
         } else if (options.settings().shots) {
-          mod.send(kind === "f" ? "coopGhost" : "coopLand", `${from.slot} ${args}`);
+          if (kind === "f") mod.send("coopGhost", `${from.slot} ${args}`);
+          else mod.send("coopLand", `${from.slot} ${args} ${kind === "t" ? 1 : 0}`);
         }
       }
     },
