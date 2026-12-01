@@ -18,9 +18,9 @@
  * stood on, while the fight goes on.
  *
  * Where the game kills through a script of its own, that script is hooked and the death never
- * happens: the player stays in the game where it was hit, but unseen, frozen, deaf to the keys and
- * touching nothing, so a boss that looks for it still finds it and the fight takes the same random
- * numbers as on everyone else's screen. Popping lets it go again. With no living teammate left in
+ * happens: the player stays in the game, moved along with its bubble, unseen, frozen, deaf to the
+ * keys and touching nothing, so a boss that looks for it still finds it, aims where the bubble is,
+ * and the fight goes on taking its random numbers. Popping lets it go again. With no living teammate left in
  * the room to pop it, the game's own death runs after all, and something that destroys the frozen
  * player some other way is a real death too. A game that kills inline, or keeps a dead player
  * around with a flag, really dies, floats, and reloads when popped.
@@ -98,7 +98,7 @@ file_text_close(${v.pend});`;
   const soft = model.kill !== null && model.deadVar === null;
   const kill = model.kill === null ? "" : `${model.kill}();`;
 
-  /** Holds the frozen player where it was hit, unseen and touching nothing. Every frame, because its
+  /** Holds the frozen player in place, unseen and touching nothing. Every frame, because its
    *  own events still run. */
   mod.resource.script.create({
     name: "freeze",
@@ -611,6 +611,12 @@ draw_set_alpha(ol_a);`,
           }
           if (${v.shotBy} >= 0 && ${v.bt} > 10) ${v.n} = ${v.shotBy};
           ${v.shotBy} = -1;
+        }
+        // The frozen player travels with its bubble, so what aims at the player aims there.
+        if (global.online_bub && global.online_soft != noone) {
+          global.online_softX = global.online_bubx + ${v.offx};
+          global.online_softY = global.online_buby + 16 * global.online_flip + ${v.offy};
+          ${call("freeze")};
         }
         // Popped, or off to a friend: beside them, on the last ground they stood on.
         // Nested: GameMaker 8 evaluates both sides of &&, and index -1 stops the game.
