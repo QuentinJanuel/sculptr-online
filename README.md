@@ -1,6 +1,6 @@
 # Online
 
-This mod allows you to see every other player, chat with them and cooperate: shared saves, and the co-op below.
+This mod allows you to see every other player, chat with them and cooperate: shared saves, and the co-op below. In a Fruit Pie room, the in-game chat and the room page's chat are one conversation.
 
 ## Co-op
 
