@@ -6,7 +6,8 @@ import {
   type Sprite,
   type UiTone,
 } from "@sculptr/sdk";
-import { findSaveModel, type SaveModel } from "@sculptr/detect";
+import { setVolume } from "./sfx";
+import { findAudioModel, findSaveModel, type SaveModel } from "@sculptr/detect";
 import { analyze, attempt, type CoopModel } from "./analyze";
 import { initGlobals, installCoop } from "./coop";
 import { coopText } from "./coop-text";
@@ -301,6 +302,11 @@ draw_set_alpha(ol_a);`,
         `${index === 0 ? "" : "else "}if (${pose} == ${index}) { ${out.first} = ${one.first}; ${out.count} = ${one.count}; ${out.speed} = ${one.speed}; }`,
     ).join("\n");
 
+  // The game's own sound volume, so the co-op sounds are as loud as the game's. A game with no
+  // setting gets nothing here and keeps full volume.
+  const gameVolume = attempt("following the game's volume", () => findAudioModel(mod.content), null);
+  const followVolume = gameVolume !== null && gameVolume.kind !== "none";
+
   mod.resource.object.create({
     name: "online",
     persistent: true,
@@ -342,6 +348,9 @@ draw_set_alpha(ol_a);`,
       "prompt",
       /** Frames left before the chat key is listened to again. See the step event. */
       "chatCool",
+      /** Frames until the game's volume is read again, and the last one sent. */
+      "volT",
+      "volLast",
       "i",
       "txt",
       "s",
@@ -394,6 +403,9 @@ draw_set_alpha(ol_a);`,
         ${v.noteT} = 0;
         ${v.chatKey} = ${gameMakerKey("Space")};
         ${v.chatCool} = 0;
+        // A second in, so the game has set its own volume before it is read.
+        ${v.volT} = 60;
+        ${v.volLast} = -1;
         ${v.fade} = 1;
         ${initGlobals}
         ${send("ready")}
@@ -432,6 +444,15 @@ draw_set_alpha(ol_a);`,
         // the same line as many. io_clear below is not enough on its own, and a burst that used to
         // be invisible now fills the panel's chat history.
         if (${v.chatCool} > 0) ${v.chatCool} -= 1;
+        ${followVolume ? `if (${v.volT} > 0) ${v.volT} -= 1;
+        else {
+          ${v.volT} = 15;
+          ${v.i} = ${gameVolume.sfx};
+          if (${v.i} != ${v.volLast}) {
+            ${v.volLast} = ${v.i};
+            ${send("volume", `string(${v.i})`)}
+          }
+        }` : ""}
         if (${v.who} != noone && ${v.chatKey} > 0 && ${v.chatCool} == 0
             && keyboard_check_pressed(${v.chatKey})) {
           ${v.chatCool} = 15;
@@ -1008,6 +1029,8 @@ draw_set_alpha(ol_a);`,
   // them), so only the bookkeeping is resent.
   // Not `heard()`: a Studio game in the emulator sends this from Create and can then spend twenty
   // seconds loading before its first step, which the watchdog would take for a game that is gone.
+  mod.on("volume", (value) => setVolume(Number(value)));
+
   mod.on("ready", () => {
     pushChatKey();
     pushPrompt();

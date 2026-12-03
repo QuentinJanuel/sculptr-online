@@ -34,6 +34,12 @@ const SOUNDS: Record<Sound, Note[]> = {
 };
 
 let context: AudioContext | null = null;
+/** The game's own sound volume, 0..1: these play over its audio, so they follow it. */
+let level = 1;
+
+export const setVolume = function (value: number): void {
+  level = Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
+};
 
 export const play = function (sound: Sound): void {
   try {
@@ -48,7 +54,8 @@ export const play = function (sound: Sound): void {
       tone.type = shape;
       tone.frequency.setValueAtTime(from, start);
       tone.frequency.exponentialRampToValueAtTime(to, start + seconds);
-      volume.gain.setValueAtTime(gain, start);
+      // An exponential ramp cannot start at 0, so a muted game is just very quiet.
+      volume.gain.setValueAtTime(Math.max(0.0001, gain * level), start);
       volume.gain.exponentialRampToValueAtTime(0.001, start + seconds);
       tone.connect(volume).connect(context.destination);
       tone.start(start);
