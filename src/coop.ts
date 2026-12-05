@@ -268,6 +268,7 @@ draw_set_alpha(ol_a);`,
       "optBullets",
       "optBubble",
       "optBounce",
+      "optMarks",
       "keyBubble",
       "keyReady",
       "here",
@@ -374,6 +375,7 @@ draw_set_alpha(ol_a);`,
         ${v.optBullets} = 1;
         ${v.optBubble} = 1;
         ${v.optBounce} = 1;
+        ${v.optMarks} = 1;
         ${v.keyBubble} = ord("B");
         ${v.keyReady} = ord("G");
         ${v.here} = 0;
@@ -857,7 +859,7 @@ draw_set_alpha(ol_a);`,
         // Where friends died.
         draw_set_color(c_white);
         for (${v.i} = 0; ${v.i} < ${GRAVES}; ${v.i} += 1) {
-          if (${v.mt}[${v.i}] > 0) {
+          if (${v.optMarks} && ${v.mt}[${v.i}] > 0) {
             draw_set_alpha(min(0.7, ${v.mt}[${v.i}] / 100));
             draw_rectangle(${v.mx}[${v.i}] - 2, ${v.my}[${v.i}] - 9, ${v.mx}[${v.i}] + 2, ${v.my}[${v.i}] + 9, false);
             draw_rectangle(${v.mx}[${v.i}] - 7, ${v.my}[${v.i}] - 5, ${v.mx}[${v.i}] + 7, ${v.my}[${v.i}] - 1, false);
@@ -1036,11 +1038,12 @@ draw_set_alpha(ol_a);`,
         ${v.wait} = 0;
         if (file_exists(${file})) file_delete(${file});
       `,
-      // "<bullets> <bubble> <bounce> <bubbleKey> <readyKey>"
+      // "<bullets> <bubble> <bounce> <bubbleKey> <readyKey> <marks>"
       coopCfg: ({ v, payload, call }) => `
         ${v.optBullets} = real(${call("field", payload, "1")});
         ${v.optBubble} = real(${call("field", payload, "2")});
         ${v.optBounce} = real(${call("field", payload, "3")});
+        ${v.optMarks} = real(${call("field", payload, "6")});
         ${v.keyBubble} = real(${call("field", payload, "4")});
         ${v.keyReady} = real(${call("field", payload, "5")});
         // A soft bubble ends in endStep, by the game's own death.

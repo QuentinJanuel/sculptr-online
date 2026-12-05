@@ -1180,6 +1180,7 @@ export default createMod((mod) => {
   const shots = mod.ui.state(true, { persist: "shots" });
   const bubble = mod.ui.state(true, { persist: "bubble" });
   const bounce = mod.ui.state(true, { persist: "bounce" });
+  const marks = mod.ui.state(true, { persist: "marks" });
   const bubbleKey = mod.ui.state("KeyB", { persist: "bubbleKey" });
   const readyKey = mod.ui.state("KeyG", { persist: "readyKey" });
   const fade = mod.ui.state(true, { persist: "fade" });
@@ -1262,6 +1263,7 @@ export default createMod((mod) => {
         onChange: () => onCoop(),
       }),
       ui.toggle({ label: () => c().bounce, value: bounce, onChange: () => onCoop() }),
+      ui.toggle({ label: () => c().marks, value: marks, onChange: () => onCoop() }),
       ui.toggle({ label: () => c().fade, value: fade, onChange: () => onCoop() }),
       ui.toggle({ label: () => c().sounds, value: sounds, onChange: () => onCoop() }),
       ui.dynamic(() => [ui.text(c().click, { tone: "muted" })]),
@@ -1322,6 +1324,7 @@ export default createMod((mod) => {
       shots: shots.value && coop.bullet !== null,
       bubble: bubble.value && coop.reload !== null,
       bounce: bounce.value,
+      marks: marks.value,
       bubbleKey: bubbleKey.value,
       readyKey: readyKey.value,
       sounds: sounds.value,
