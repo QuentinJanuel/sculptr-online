@@ -523,6 +523,8 @@ draw_set_alpha(ol_a);`,
         }
       `,
       draw: ({ v, call }) => `
+        if (view_enabled) d3d_set_projection_ortho(view_xview[view_current], view_yview[view_current], view_wview[view_current], view_hview[view_current], view_angle[view_current]);
+        else d3d_set_projection_ortho(0, 0, room_width, room_height, 0);
         ${sprites.map((sprite, slot) => `${v.spr}[${slot}] = ${sprite.id};`).join("\n        ")}
         ${v.who} = ${call("me")};
         for (${v.i} = 0; ${v.i} < ${SLOTS}; ${v.i} += 1) {
@@ -560,8 +562,8 @@ draw_set_alpha(ol_a);`,
         }
         if (${v.noteT} > 0) {
           if (view_enabled) {
-            ${v.l} = view_xview[0] + view_wview[0] / 2;
-            ${v.t} = view_yview[0] + 16;
+            ${v.l} = view_xview[view_current] + view_wview[view_current] / 2;
+            ${v.t} = view_yview[view_current] + 16;
           } else {
             ${v.l} = room_width / 2;
             ${v.t} = 16;
