@@ -850,10 +850,13 @@ draw_set_alpha(ol_a);`,
       `,
 
       draw: ({ v, call, send, engine }) => `
+        // A game object may have left its own projection behind (Kamilia 3's Mob8 does), so draw in the view's.
         if (view_enabled) {
-          ${v.vl} = view_xview[0]; ${v.vt} = view_yview[0]; ${v.vw} = view_wview[0]; ${v.vh} = view_hview[0];
+          ${v.vl} = view_xview[view_current]; ${v.vt} = view_yview[view_current]; ${v.vw} = view_wview[view_current]; ${v.vh} = view_hview[view_current];
+          d3d_set_projection_ortho(${v.vl}, ${v.vt}, ${v.vw}, ${v.vh}, view_angle[view_current]);
         } else {
           ${v.vl} = 0; ${v.vt} = 0; ${v.vw} = room_width; ${v.vh} = room_height;
+          d3d_set_projection_ortho(0, 0, room_width, room_height, 0);
         }
 
         // Where friends died.
