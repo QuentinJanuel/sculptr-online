@@ -517,7 +517,7 @@ draw_set_alpha(ol_a);`,
             global.online_bub = 0;
             ${wake(v)}
           }
-        } else if (${v.had} && room == ${v.lastRoom} && ${v.wait} == 0) {
+        } else if (${v.had} && room == ${v.lastRoom} && ${v.wait} == 0 && !${call("held")}) {
           ${v.gone} = 1;
           ${v.goneRoom} = room;
         } else if (${v.gone} > 0) {

@@ -5,6 +5,7 @@ import {
   type Ref,
   type Sprite,
   type UiTone,
+  walk,
 } from "@sculptr/sdk";
 import { setVolume } from "./sfx";
 import { findAudioModel, findSaveModel, type SaveModel } from "@sculptr/detect";
@@ -244,6 +245,17 @@ if (global.online_found == global.online_soft) global.online_found = noone;
 return global.online_found;`,
   });
 
+  // Whether the game deactivated its player (a pause screen) rather than it being gone: looked at by
+  // activating it, then put back. Only when no player is active at all, so putting back is exact.
+  mod.resource.script.create({
+    name: "held",
+    body: () => `${player.objects.map((object) => `if (instance_exists(${object})) return 0;`).join("\n")}
+${player.objects.map((object) => `instance_activate_object(${object});`).join("\n")}
+global.online_held = ${player.objects.map((object) => `instance_exists(${object})`).join(" || ") || "0"};
+${player.objects.map((object) => `instance_deactivate_object(${object});`).join("\n")}
+return global.online_held;`,
+  });
+
   mod.resource.script.create({
     name: "label",
     args: ["x", "y", "text", "alpha"],
@@ -306,6 +318,53 @@ draw_set_alpha(ol_a);`,
   // setting gets nothing here and keeps full volume.
   const gameVolume = attempt("following the game's volume", () => findAudioModel(mod.content), null);
   const followVolume = gameVolume !== null && gameVolume.kind !== "none";
+
+  // A game that deactivates instances (a camera keeping only what is on screen, a pause screen)
+  // takes this mod with them, and a deactivated mod neither sends nor hears anything. So every
+  // object the mod's mail goes through is found here once, by name: the host's channel and loader,
+  // and this mod's own objects, which the SDK names with this object's prefix (`<prefix>o_online`).
+  // Mod objects come after the game's, so the first gap past the game's last object ends the list.
+  const keepLookup = `global.online_nkeep = 0;
+global.online_kp = object_get_name(object_index);
+global.online_kp = string_copy(global.online_kp, 1, string_length(global.online_kp) - string_length("o_online"));
+global.online_n = -1;
+for (global.online_k = 0; global.online_k < 100000; global.online_k += 1) {
+  if (object_exists(global.online_k)) {
+    global.online_n += 1;
+    global.online_s = object_get_name(global.online_k);
+    if (global.online_s == "mod_channel" || global.online_s == "mod_runtime" || string_pos(global.online_kp, global.online_s) == 1) {
+      global.online_keep[global.online_nkeep] = global.online_k;
+      global.online_nkeep += 1;
+    }
+  } else if (global.online_n >= ${mod.content.objects.length - 1}) break;
+}`;
+  // ...and activated again right after each of the game's deactivations, before anything else runs.
+  // Deactivating one of the game's own objects by name cannot reach the mod's, so that is left be.
+  // Placed before the next statement where there is one: an insertion wraps its statement in
+  // braces, and GameMaker 8 refuses code that opens with a block and goes on after it, which is
+  // what an "after" on the first line of a code action would make.
+  for (const { body } of [...mod.content.scripts, ...mod.content.events, ...mod.content.rooms]) {
+    const blocks = [
+      body,
+      ...[...walk(body)].flatMap((s) =>
+        s.k === "if" ? [s.then, s.else] : s.k === "with" || s.k === "loop" ? [s.body] : s.k === "switch" ? s.bodies : [],
+      ),
+    ];
+    for (const block of blocks) {
+      block.forEach((stmt, index) => {
+        if (stmt.k !== "call" || !stmt.call.name.startsWith("instance_deactivate_")) return;
+        if (stmt.call.name === "instance_deactivate_object" && stmt.call.args[0]?.k === "asset") return;
+        const next = block[index + 1];
+        const before = next?.at !== undefined && next.k !== "unknown";
+        attempt("staying active where the game deactivates instances", () => mod.resource.script.insert({
+          at: before ? next : stmt,
+          place: before ? "before" : "after",
+          body: () => `var ol_k;
+for (ol_k = 0; ol_k < global.online_nkeep; ol_k += 1) instance_activate_object(global.online_keep[ol_k]);`,
+        }), undefined);
+      });
+    }
+  }
 
   mod.resource.object.create({
     name: "online",
@@ -408,6 +467,7 @@ draw_set_alpha(ol_a);`,
         ${v.volLast} = -1;
         ${v.fade} = 1;
         ${initGlobals}
+        ${keepLookup}
         ${send("ready")}
       `,
       step: ({ v, call, send }) => `
