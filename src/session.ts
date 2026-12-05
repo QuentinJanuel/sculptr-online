@@ -26,6 +26,8 @@ export interface CoopSettings {
   shots: boolean;
   bubble: boolean;
   bounce: boolean;
+  /** Whether a cross is drawn where a friend died. */
+  marks: boolean;
   sounds: boolean;
   bubbleKey: string;
   readyKey: string;
@@ -118,7 +120,7 @@ export const startSession = function (
     const key = (code: string) => gameMakerKey(code);
     mod.send(
       "coopCfg",
-      [Number(s.shots), Number(s.bubble), Number(s.bounce), key(s.bubbleKey), key(s.readyKey)].join(" "),
+      [Number(s.shots), Number(s.bubble), Number(s.bounce), key(s.bubbleKey), key(s.readyKey), Number(s.marks)].join(" "),
     );
     const bubbleKey = s.bubbleKey.replace(/^Key/u, "");
     const words: Record<(typeof WORDS)[number], string> = {
